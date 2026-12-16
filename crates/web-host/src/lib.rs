@@ -117,6 +117,83 @@ impl Incoming {
     }
 }
 
+/// The parent page's origin named in the app's URL with `&hostOrigin=` (percent-encoded), for a
+/// host that frames the app from ANOTHER origin, an opaque one included (`<iframe sandbox>`
+/// without `allow-same-origin`, which a host uses to keep the app away from its own storage and
+/// DOM). `None`: no `hostOrigin`, so the parent must share the page's origin. `Some(Ok(origin))`:
+/// only `window.parent` speaking from exactly that origin is heard, and messages are posted to it
+/// alone, never `"*"`. `Some(Err(raw))`: the value is not exactly a serialized `http`/`https`
+/// origin (scheme, host and optional port, lowercase, no path, no wildcard, not `null`), and
+/// there is no bridge at all.
+pub fn named_host_origin(query: &str) -> Option<Result<String, String>> {
+    let query = query.strip_prefix('?').unwrap_or(query);
+    let raw = query.split('&').find_map(|pair| pair.strip_prefix("hostOrigin="))?;
+    let decoded = percent_decode(raw);
+    Some(match decoded {
+        Some(origin) if is_serialized_origin(&origin) => Ok(origin),
+        Some(other) => Err(other),
+        None => Err(raw.to_string()),
+    })
+}
+
+/// `%XX` escapes and `+` (a space, which no origin has) decoded; `None` for a broken escape or
+/// bytes that are not UTF-8.
+fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = raw.get(i + 1..i + 3)?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether `s` is an origin as a browser serializes it (`MessageEvent.origin`): `http` or `https`,
+/// `://`, a lowercase host (a name, an IPv4 address or a bracketed IPv6 one) and an optional
+/// port, and nothing after it.
+fn is_serialized_origin(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) else { return false };
+    let (host_ok, port) = if let Some(v6) = rest.strip_prefix('[') {
+        let Some((addr, after)) = v6.split_once(']') else { return false };
+        let addr_ok = !addr.is_empty() && addr.chars().all(|c| (c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) || c == ':' || c == '.');
+        let port = match after {
+            "" => None,
+            p => match p.strip_prefix(':') {
+                Some(port) => Some(port),
+                None => return false,
+            },
+        };
+        (addr_ok, port)
+    } else {
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (rest, None),
+        };
+        let host_ok = !host.is_empty()
+            && !host.starts_with('.')
+            && !host.starts_with('-')
+            && host.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-');
+        (host_ok, port)
+    };
+    let port_ok =
+        port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u32>().is_ok_and(|n| n <= 65535));
+    host_ok && port_ok
+}
+
 /// The `type` of a message: `<app>:<kind>`.
 pub fn message_type(app: &str, kind: &str) -> String {
     format!("{app}:{kind}")
@@ -294,5 +371,35 @@ mod tests {
         assert_eq!(*seen.borrow(), ["start open", "end open", "start saved", "end saved", "start handoff-done", "end handoff-done"]);
         shared.deliver("host");
         assert_eq!(seen.borrow().len(), 8, "the inbox is usable again after draining");
+    }
+
+    #[test]
+    fn a_named_host_origin_is_taken_only_when_it_is_exactly_an_origin() {
+        assert_eq!(named_host_origin(""), None);
+        assert_eq!(named_host_origin("?host=parent"), None);
+        assert_eq!(named_host_origin("?host=parent&hostOrigin=http%3A%2F%2F127.0.0.1%3A4747"), Some(Ok("http://127.0.0.1:4747".into())));
+        assert_eq!(named_host_origin("host=parent&hostOrigin=https://host.example&webgl"), Some(Ok("https://host.example".into())));
+        assert_eq!(named_host_origin("hostOrigin=https%3A%2F%2Fapp.example.net%3A4751"), Some(Ok("https://app.example.net:4751".into())));
+        assert_eq!(named_host_origin("hostOrigin=http%3A%2F%2F%5B%3A%3A1%5D%3A4747"), Some(Ok("http://[::1]:4747".into())));
+        for bad in [
+            "hostOrigin=",
+            "hostOrigin=null",
+            "hostOrigin=*",
+            "hostOrigin=https%3A%2F%2Fhost.example%2F",
+            "hostOrigin=https%3A%2F%2Fhost.example%2Fpath",
+            "hostOrigin=https%3A%2F%2FHost.Example",
+            "hostOrigin=https%3A%2F%2Fuser%40host.example",
+            "hostOrigin=https%3A%2F%2Fhost.example%3A99999",
+            "hostOrigin=https%3A%2F%2Fhost.example%3A",
+            "hostOrigin=https%3A%2F%2Fhost.example%3Fq",
+            "hostOrigin=ftp%3A%2F%2Fhost.example",
+            "hostOrigin=javascript%3Aalert(1)",
+            "hostOrigin=https%3A%2F%2F",
+            "hostOrigin=https%3A%2F%2F%5B%5D",
+            "hostOrigin=%ZZ",
+            "hostOrigin=%FF",
+        ] {
+            assert!(matches!(named_host_origin(bad), Some(Err(_))), "{bad} must turn the bridge off");
+        }
     }
 }

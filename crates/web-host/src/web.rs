@@ -47,8 +47,9 @@ pub enum Message {
 }
 
 enum Transport {
-    /// The same-origin parent window; only it is heard and answered.
-    Parent { window: web_sys::Window, parent: web_sys::Window, origin: String },
+    /// The parent window on `origin` (the page's own, or the one `?hostOrigin=` names); only it
+    /// is heard and answered.
+    Parent { window: web_sys::Window, parent: web_sys::Window, origin: String, named: bool },
     /// The app's canvas; messages are `CustomEvent`s on it.
     Page { canvas: web_sys::EventTarget },
 }
@@ -63,7 +64,9 @@ pub struct Host {
 impl Host {
     /// The host for `app` (its id, as in `<app>:ready`) running on `canvas`, or `None` when the
     /// app is not hosted: no `?host=parent` and no `data-host="page"`, no framing parent, or a
-    /// parent on another origin (messages only go to this origin, so the browser would drop them).
+    /// parent on another origin (messages only go to this origin, so the browser would drop them)
+    /// that the URL does not name with `&hostOrigin=` ([`crate::named_host_origin`]). A
+    /// `hostOrigin` that is not exactly an origin is `None` too.
     pub fn connect(app: &'static str, canvas: &web_sys::Element) -> Option<Self> {
         let window = web_sys::window()?;
         let query = window.location().search().unwrap_or_default();
@@ -73,16 +76,35 @@ impl Host {
                 if js_sys::Object::is(&parent, &window) {
                     return None;
                 }
-                let origin = window.location().origin().ok()?;
-                // Reading another origin's location throws, which is `None` too.
-                if parent.location().origin().ok()? != origin {
-                    return None;
-                }
-                Transport::Parent { window, parent, origin }
+                let (origin, named) = match crate::named_host_origin(&query) {
+                    // The host frames the app from another (or an opaque) origin and says which
+                    // origin it is: the parent's location can't be read, so the named origin is
+                    // the one filter, on what is heard and on where messages go.
+                    Some(Ok(named)) => (named, true),
+                    Some(Err(_)) => return None,
+                    None => {
+                        let origin = window.location().origin().ok()?;
+                        // Reading another origin's location throws, which is `None` too.
+                        if parent.location().origin().ok()? != origin {
+                            return None;
+                        }
+                        (origin, false)
+                    }
+                };
+                Transport::Parent { window, parent, origin, named }
             }
             Mode::Page => Transport::Page { canvas: canvas.clone().into() },
         };
         Some(Self { app, transport, dirty: Cell::new(None) })
+    }
+
+    /// The parent's origin when the URL named it with `&hostOrigin=`: the app may then run in an
+    /// opaque origin (a sandboxed frame) and still talk to its host.
+    pub fn named_origin(&self) -> Option<&str> {
+        match &self.transport {
+            Transport::Parent { origin, named: true, .. } => Some(origin),
+            _ => None,
+        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -100,7 +122,7 @@ impl Host {
         let app = self.app;
         let inbox = Rc::new(Inbox::new(handler));
         match &self.transport {
-            Transport::Parent { window, parent, origin } => {
+            Transport::Parent { window, parent, origin, .. } => {
                 let (parent, origin, inbox) = (parent.clone(), origin.clone(), inbox.clone());
                 let on_message = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
                     if event.origin() != origin || !event.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
