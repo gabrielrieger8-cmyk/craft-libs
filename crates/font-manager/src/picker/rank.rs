@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_font_catalog::{Catalog, FaceData, FaceInfo, LocalizedName, Outlines, is_private_family};
+use craft_font_catalog::{Catalog, FaceData, FaceInfo, LocalizedName, Outlines};
 use craft_host::Wake;
 use craft_host::queue::{JobQueue, Priority, QueueOptions};
 use craft_host::target::Runtime;
@@ -29,6 +29,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// What the catalog says about a family, read once per catalog generation.
+#[derive(Clone)]
 pub(super) struct Info {
     pub(super) localized: Vec<LocalizedName>,
     /// Variable when any face of the family is; else the outlines of the regular face.
@@ -246,27 +247,40 @@ struct RankKey {
 impl FamilyInfos {
     /// The family data of `catalog` as it is now; build it again when the catalog's generation moves.
     pub fn of(catalog: &Catalog) -> FamilyInfos {
+        // Grouped ignoring ASCII case as the catalog groups families. Each spelling of the family's faces finds the
+        // family's data; the first face's spelling is the catalog's ([`Catalog::families`]).
         let mut groups: HashMap<String, Vec<FaceInfo>> = HashMap::new();
         for face in catalog.faces().iter() {
-            groups.entry(face.family.clone()).or_default().push(face.clone());
+            groups.entry(face.family.to_ascii_lowercase()).or_default().push(face.clone());
         }
-        let families = groups
-            .into_iter()
-            .filter_map(|(family, faces)| {
-                let regular = regular_face(&faces)?.clone();
-                let localized = faces.iter().flat_map(|f| f.localized_families.iter().cloned()).collect();
-                let format = if faces.iter().any(|f| f.variable) {
-                    FontFormat::Variable
-                } else if regular.outlines == Outlines::TrueType {
-                    FontFormat::TrueType
-                } else {
-                    FontFormat::OpenType
-                };
-                let weights = grades(&faces, |face| weight_grade(face.weight));
-                let widths = grades(&faces, |face| width_grade(face.width));
-                Some((family, Info { localized, format, styles: faces.len(), regular, weights, widths }))
-            })
-            .collect();
+        let mut families: HashMap<String, Info> = HashMap::new();
+        for mut faces in groups.into_values() {
+            let mut spellings: Vec<String> = Vec::new();
+            for face in &faces {
+                if !spellings.contains(&face.family) {
+                    spellings.push(face.family.clone());
+                }
+            }
+            // A family with listed faces shows only those; a hidden family (a document's) keeps all of its faces.
+            if faces.iter().any(|f| !f.is_hidden()) {
+                faces.retain(|f| !f.is_hidden());
+            }
+            let Some(regular) = regular_face(&faces).cloned() else { continue };
+            let localized = faces.iter().flat_map(|f| f.localized_families.iter().cloned()).collect();
+            let format = if faces.iter().any(|f| f.variable) {
+                FontFormat::Variable
+            } else if regular.outlines == Outlines::TrueType {
+                FontFormat::TrueType
+            } else {
+                FontFormat::OpenType
+            };
+            let weights = grades(&faces, |face| weight_grade(face.weight));
+            let widths = grades(&faces, |face| width_grade(face.width));
+            let info = Info { localized, format, styles: faces.len(), regular, weights, widths };
+            for spelling in spellings {
+                families.insert(spelling, info.clone());
+            }
+        }
         FamilyInfos {
             families,
             scripts: Mutex::new(HashMap::new()),
@@ -296,9 +310,8 @@ impl FamilyInfos {
         }
         let matcher = Matcher::new(language.folder, listing.query);
         let mut ranked: Vec<(Rank, FamilyRow)> = catalog
-            .families()
+            .listed_families()
             .iter()
-            .filter(|family| !is_private_family(family))
             .filter_map(|family| {
                 let info = self.families.get(family)?;
                 let shown = shown_name(info, family, listing.language, english);
@@ -311,6 +324,7 @@ impl FamilyInfos {
                     format: Some(info.format),
                     styles: info.styles,
                     recent: false,
+                    emoji: false,
                     shown,
                 };
                 Some((rank, row))
@@ -322,11 +336,25 @@ impl FamilyInfos {
             }
             if let Some(found) = matcher.score(name) {
                 let starred = settings.is_some_and(|s| s.favorites.iter().any(|f| f == name));
-                let row = FamilyRow { family: name.clone(), shown: name.clone(), starred, class: None, format: None, styles: 0, recent: false };
+                let row = FamilyRow {
+                    family: name.clone(),
+                    shown: name.clone(),
+                    starred,
+                    class: None,
+                    format: None,
+                    styles: 0,
+                    recent: false,
+                    emoji: false,
+                };
                 ranked.push((found.rank, row));
             }
         }
-        ranked.sort_by(|(a_rank, a), (b_rank, b)| a_rank.cmp(b_rank).then_with(|| language.collator.compare(&a.shown, &b.shown)));
+        // In the browse list the name-language preference changes the caption, not the family's place.
+        let browse = matcher.is_empty();
+        ranked.sort_by(|(a_rank, a), (b_rank, b)| {
+            let (a_name, b_name) = if browse { (&a.family, &b.family) } else { (&a.shown, &b.shown) };
+            a_rank.cmp(b_rank).then_with(|| language.collator.compare(a_name, b_name))
+        });
         let rows: Vec<FamilyRow> = ranked.into_iter().map(|(_, row)| row).collect();
         if cache.len() >= RANKINGS_HELD {
             cache.remove(0);
@@ -398,7 +426,11 @@ impl FamilyInfos {
                 if cancel.is_cancelled() {
                     return kind.empty();
                 }
-                // A read that panics delivers the empty read, so its key leaves `waiting` like any other.
+                // This wrapper is kept on purpose. The job queue contains a panic on its lane but drops the job's result, so
+                // a read that panicked would stay in `waiting` for ever and the list would stay on "Font information is
+                // loading." until the next input. The wrapper turns it into the empty read (the family counts as
+                // unreadable) so the key leaves `waiting` like any other. The panic itself is not hidden: the panic hook
+                // still reports it. On WebAssembly a panic aborts, and no wrapper changes that.
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kind.read(&catalog, &face))).unwrap_or_else(|_| kind.empty())
             });
         }
@@ -434,7 +466,8 @@ impl FamilyInfos {
         }
     }
 
-    /// What the family's regular face's outlines show, read on first use; nothing when the face can't be read.
+    /// What the family's regular face's outlines show, read on first use (here, on the calling thread: the headless
+    /// listing); nothing when the face can't be read, which stays cached for this catalog generation.
     pub(super) fn shape(&self, catalog: &Catalog, family: &str) -> Shape {
         if let Some(shape) = lock(&self.shapes).get(family) {
             return *shape;
@@ -484,8 +517,8 @@ impl FamilyInfos {
     }
 
     /// What a family's sample says, in its row and in the banner: `sample` when the family's regular face (`face`, as
-    /// the face registry loaded it) draws it, else its name, else the first glyphs the face has (a symbol face, or a
-    /// face without the sample's script).
+    /// the face registry loaded it) draws it, else its name, else the first of [`SCRIPT_SAMPLES`] it draws, else the
+    /// first glyphs the face has (a symbol face, or a face without the sample's script).
     pub(super) fn sample_text(&self, family: &str, sample: &str, shown: &str, face: &FaceBytes) -> String {
         let key = (family.to_owned(), sample.to_owned());
         if let Some(text) = lock(&self.samples).get(&key) {
@@ -497,6 +530,16 @@ impl FamilyInfos {
     }
 }
 
+/// Letters of scripts a face may draw without Latin letters, sampled when it draws neither the sample nor its name, so
+/// its row shows its own script rather than the punctuation its `cmap` maps first. Each is the first letters of its
+/// script in alphabetical order.
+const SCRIPT_SAMPLES: [&str; 2] = [
+    // Hebrew: "אבגד הוז", alef to zayin.
+    "\u{5D0}\u{5D1}\u{5D2}\u{5D3} \u{5D4}\u{5D5}\u{5D6}",
+    // Arabic: "أبجد هوز", the first words of the abjad order.
+    "\u{623}\u{628}\u{62C}\u{62F} \u{647}\u{648}\u{632}",
+];
+
 fn draws(face: &FaceBytes, sample: &str, shown: &str) -> Option<String> {
     let font = FontRef::from_index(&face.bytes, face.index).ok()?;
     let map = font.charmap();
@@ -507,6 +550,11 @@ fn draws(face: &FaceBytes, sample: &str, shown: &str) -> Option<String> {
     }
     if drawn(shown) {
         return Some(shown.to_owned());
+    }
+    for text in SCRIPT_SAMPLES {
+        if drawn(text) {
+            return Some(text.to_owned());
+        }
     }
     let first = map
         .mappings()
@@ -756,6 +804,13 @@ fn panose_contrast(panose: [u8; 10]) -> Option<Grade> {
 /// The x-height, contrast, case and figures of a face at its variation location (a named instance's), from its
 /// `OS/2` metrics (with `MVAR`'s deltas) and the outlines of `x`, `H`, `o`, `0` and the Latin letters. `None` when the
 /// face can't be loaded or states no units per em. `seen` gets the bytes the read uses.
+///
+/// The work per family is bounded by count, not by time: at most four glyph outlines for the height, contrast and
+/// figures, and for the case at most 52 more (each small letter with a glyph of its own, and its capital). Each outline
+/// is drawn by skrifa, which reports malformed data as an error. There is no time limit, so a face with unusually
+/// large glyphs costs its outlines' size times that count on one host job lane. A read that fails (the face cannot
+/// be loaded or parsed, or states no units per em) is final for the [`FamilyInfos`] that holds it, which lives for one
+/// catalog generation: the family is left out while an outline property is chosen, and a rescan reads it again.
 fn read_shape(catalog: &Catalog, face: &FaceInfo, seen: &mut dyn FnMut(&[u8])) -> Option<Shape> {
     let data = face_data(catalog, face, seen)?;
     let font = FontRef::from_index(data.bytes(), data.index()).ok()?;
@@ -895,6 +950,15 @@ pub(super) struct Listing<'a> {
     pub(super) served: &'a [String],
     /// The host's family sets; those whose key is in the filters and that are enabled narrow the list.
     pub(super) sets: &'a [FamilySet<'a>],
+    /// The installed emoji families form a section after the recents while nothing is typed and no filter is on.
+    pub(super) emoji: bool,
+}
+
+/// Whether `family` is an emoji family: its name holds "emoji", ignoring ASCII case (Noto Color Emoji, Segoe UI Emoji,
+/// Apple Color Emoji, Twemoji). The catalog's scan records no colour tables, so the name is what tells. It allocates
+/// nothing, as the popup asks it of every listed family each pass.
+pub(super) fn emoji_family(family: &str) -> bool {
+    family.as_bytes().windows(5).any(|word| word.eq_ignore_ascii_case(b"emoji"))
 }
 
 /// The sets that filter: their key is in `filters.sets` and they are enabled. A key naming a disabled set or no set
@@ -910,8 +974,9 @@ pub(super) struct Language<'a> {
 }
 
 /// The rows the list shows for `listing` and whether Show Similar Fonts had a reference to compare with: recents
-/// first (when the query is empty and no filter is on), then the matching families, the best match first and ties
-/// in the interface language's order. A list that is not `narrowed` has no filters and no recents.
+/// first (when the query is empty and no filter is on), then in that same case, when `listing.emoji` asks for it, the
+/// installed emoji families in their order, then the matching families, the best match first and ties in the interface
+/// language's order. A list that is not `narrowed` has no filters, no recents and no emoji section.
 pub(super) fn list(
     catalog: &Arc<Catalog>,
     infos: &FamilyInfos,
@@ -1031,6 +1096,18 @@ fn list_with_read(
                 || matches!(read(&r.family, ReadKind::Scripts), Some(FontRead::Scripts(scripts)) if scripts.contains(&script))
         });
     }
+    if let Some(preset) = filters.indic_preset {
+        rows.retain(|r| {
+            if !preset.family_matches(&r.family) {
+                return false;
+            }
+            infos.families.contains_key(&r.family)
+                && matches!(
+                    read(&r.family, ReadKind::Scripts),
+                    Some(FontRead::Scripts(scripts)) if preset.scripts().iter().any(|script| scripts.contains(script))
+                )
+        });
+    }
     if filters.properties.any() {
         rows.retain(|r| infos.has(&r.family, &filters.properties, read));
     }
@@ -1057,17 +1134,25 @@ fn list_with_read(
         }
     }
     let narrowing = !on.is_empty() || (FontFilters { sets: Vec::new(), ..filters.clone() }).any();
-    if narrowed
-        && matcher.is_empty()
-        && !narrowing
-        && let Some(settings) = settings
-    {
+    let browsing = narrowed && matcher.is_empty() && !narrowing;
+    if browsing && listing.emoji {
+        // Moved, not copied: each installed emoji family is listed in the section only, in the families' order. A
+        // served family is not installed and keeps its place.
+        let (mut emoji, others): (Vec<FamilyRow>, Vec<FamilyRow>) =
+            rows.into_iter().partition(|r| infos.families.contains_key(&r.family) && emoji_family(&r.family));
+        for row in &mut emoji {
+            row.emoji = true;
+        }
+        emoji.extend(others);
+        rows = emoji;
+    }
+    if browsing && let Some(settings) = settings {
         let recent: Vec<FamilyRow> = settings
             .recent
             .iter()
             .take(settings.recent_limit)
             .filter_map(|f| rows.iter().find(|r| r.family == *f))
-            .map(|r| FamilyRow { recent: true, ..r.clone() })
+            .map(|r| FamilyRow { recent: true, emoji: false, ..r.clone() })
             .collect();
         rows.splice(0..0, recent);
     }
