@@ -27,6 +27,8 @@ pub use row::LAYER_THUMB_CHECKER;
 
 use std::cell::{Cell, RefCell};
 
+use craft_behavior::Mixed;
+
 use craft_ui::contract::{
     Bind, CommandSet as _, Commands as _, Entry, MemoProps, MemoView, NoValue, Outbox, Outcome, Show, ShowContainer as _, Tracked,
 };
@@ -549,20 +551,17 @@ impl<'a, T: LayerTree> LayersPanel<'a, T> {
             .fill()
             .command_scope(LayersPanelKeys::SCOPE)
             .header(|ui, stack| {
-                let read = |filter: &mut Option<Bind<'_, LayerFilter>>, stack: &mut craft_ui::contract::BodyCx<'_>| -> Option<LayerFilter> {
-                    match filter.as_mut() {
-                        Some(bind) => bind.reborrow().read(stack).and_then(|value| value.same().cloned()),
-                        None => Some(stack.memory::<Session<T::Id>>().filter.clone()),
-                    }
+                let held = |filter: &mut Option<Bind<'_, LayerFilter>>, stack: &mut craft_ui::contract::BodyCx<'_>| match filter.as_mut() {
+                    Some(bind) => bind.reborrow().read(stack).unwrap_or(Mixed::Mixed),
+                    None => Mixed::Same(stack.memory::<Session<T::Id>>().filter.clone()),
                 };
-                let shown_filter = read(&mut filter, stack);
-                let before = shown_filter.clone().unwrap_or_default();
+                let before = held(&mut filter, stack);
                 let mut edited = false;
                 if filter_bar && settings.show_filters && !filter_types.is_empty() {
-                    let modes = tree.blend_modes(false, &before.mode);
+                    let modes = tree.blend_modes(false, before.same().map_or("normal", |filter| &filter.mode));
                     let mut filter_edits = Vec::new();
                     let props = FilterProps {
-                        filter: shown_filter.as_ref(),
+                        filter: before.same(),
                         enabled: filter_enabled,
                         controls_enabled: filter_controls_enabled,
                         types: &filter_types,
@@ -589,7 +588,7 @@ impl<'a, T: LayerTree> LayersPanel<'a, T> {
                         }
                     }
                 }
-                let mut listed = read(&mut filter, stack).unwrap_or_default();
+                let mut listed = held(&mut filter, stack).same().cloned().unwrap_or_default();
                 if !filter_types.is_empty() {
                     listed.by = listed.by.among(&filter_types);
                 }
@@ -687,17 +686,16 @@ struct FilterProps<'a> {
 }
 
 fn show_filter_bar(props: &mut FilterProps<'_>, ui: &mut Ui) -> bool {
-    let given = props.filter.map_or(craft_behavior::Mixed::Mixed, |filter| craft_behavior::Mixed::Same(filter.clone()));
+    let given = props.filter.map_or(Mixed::Mixed, |filter| Mixed::Same(filter.clone()));
     if !props.enabled {
-        // A greyed bar shows the filter (the default one when the binding holds none or a mixed value, as the rows
-        // below list by it) and writes nothing back: no edit, no Find Layers switch and no fallback to an offered type
-        // (the rows below still list by that fallback).
-        let shown = craft_behavior::Mixed::Same(props.filter.cloned().unwrap_or_default());
+        // A greyed bar shows the filter as the binding holds it (mixed when it holds a mixed value) and writes nothing
+        // back: no edit, no Find Layers switch and no fallback to an offered type (the rows below still list by that
+        // fallback).
         with_env(
             ui,
             |set| set.enabled = Some(false),
             |ui| {
-                let _ = LayerFilterBar::new(Bind::given(shown)).filter_types(props.types).blend_modes(props.modes).show(ui);
+                let _ = LayerFilterBar::new(Bind::given(given)).filter_types(props.types).blend_modes(props.modes).show(ui);
             },
         );
         return false;
